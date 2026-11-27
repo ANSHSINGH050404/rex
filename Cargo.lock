@@ -4330,6 +4330,9 @@ name = "rex"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "serde_json",
+ "smol",
+ "unicode-segmentation",
 ]
 
 [[package]]
