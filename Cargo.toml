@@ -2,6 +2,11 @@
 name = "rex"
 version = "0.1.0"
 edition = "2024"
+description = "A desktop workspace for OpenCode"
+license = "MIT"
+readme = "README.md"
+homepage = "https://rex-two-pi.vercel.app"
+repository = "https://github.com/ANSHSINGH050404/rex"
 
 [dependencies]
 gpui = "0.2"
