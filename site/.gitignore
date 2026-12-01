@@ -1,0 +1,9 @@
+/node_modules/
+/.next/
+/out/
+/release.json
+/next-env.d.ts
+/tsconfig.tsbuildinfo
+/.vercel/
+.vercel
+.env*
