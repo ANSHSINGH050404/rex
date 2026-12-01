@@ -14,4 +14,4 @@ A conversation in a project that can be reopened and continued after restarting 
 OpenCode's record of a conversation, linked to a Rex thread so the agent can resume with its prior context.
 
 **Run**:
-An agent's attempt to respond to a prompt in a thread. A run stopped by quitting Rex is interrupted.
+An agent's attempt to respond to a prompt in a thread. A run stopped by the user or by quitting Rex is interrupted.

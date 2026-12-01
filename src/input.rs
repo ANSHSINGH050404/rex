@@ -742,27 +742,14 @@ impl ComposerInput {
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        self.content = "".into();
-        self.selected_range = 0..0;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.last_layout = None;
-        cx.notify();
+        self.set_content("", cx);
     }
 
     pub fn submit(&mut self, cx: &mut Context<Self>) {
-        let text = self.content.trim().to_string();
-        if text.is_empty() {
-            return;
+        let text = self.content.trim();
+        if !text.is_empty() {
+            cx.emit(ComposerEvent::Submit(text.to_owned()));
         }
-
-        self.content = "".into();
-        self.selected_range = 0..0;
-        self.selection_reversed = false;
-        self.marked_range = None;
-        self.last_layout = None;
-        cx.emit(ComposerEvent::Submit(text));
-        cx.notify();
     }
 
     fn left(&mut self, _: &Left, _: &mut Window, cx: &mut Context<Self>) {

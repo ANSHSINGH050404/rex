@@ -3,6 +3,7 @@ mod markdown;
 mod model;
 mod opencode;
 mod sound;
+mod storage;
 mod theme;
 
 use std::borrow::Cow;
@@ -78,7 +79,6 @@ impl AssetSource for Assets {
 // ---------------------------------------------------------------------------
 
 const EFFORTS: [&str; 3] = ["Fast", "Medium", "High"];
-const PERMISSIONS: [&str; 3] = ["Ask", "Auto", "Full access"];
 
 // ---------------------------------------------------------------------------
 // App state
@@ -101,11 +101,15 @@ struct Rex {
     models: Vec<String>,
     model: usize,
     effort: usize,
-    permission: usize,
-    pending: Vec<u64>,
+    pending: std::collections::HashMap<u64, opencode::Run>,
+    drafts: std::collections::HashMap<u64, String>,
+    storage: Result<storage::Storage, String>,
+    closing: bool,
+    _quit_subscription: Subscription,
     toast: Option<String>,
     toast_id: u64,
     _composer_subscription: Subscription,
+    _composer_observer: Subscription,
     _search_subscription: Subscription,
 }
 
@@ -118,27 +122,32 @@ impl Rex {
             let input::ComposerEvent::Submit(text) = event;
             this.send_message(text.clone(), cx);
         });
+        let composer_observer = cx.observe(&composer, |_, _, cx| cx.notify());
         let search_subscription = cx.observe(&search, |_, _, cx| cx.notify());
 
-        let threads: Vec<Thread> = Vec::new();
-        let selected_thread: Option<u64> = None;
+        let mut storage = storage::Storage::open().map_err(|error| error.to_string());
+        let (projects, threads) = match &mut storage {
+            Ok(db) => match db.load() {
+                Ok(data) => data,
+                Err(error) => {
+                    storage = Err(error.to_string());
+                    Default::default()
+                }
+            },
+            Err(_) => Default::default(),
+        };
+        let selected_thread = threads.first().map(|thread| thread.id);
+        let next_thread_id = threads.first().map_or(1, |thread| thread.id + 1);
+        let quit_subscription = cx.on_app_quit(|this, _| {
+            this.stop_all();
+            async {}
+        });
 
         Self {
-            projects: vec![Project {
-                name: std::env::current_dir()
-                    .ok()
-                    .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
-                    .unwrap_or_else(|| "workspace".to_string()),
-                initials: "W".into(),
-                fg: theme::primary(),
-                bg: theme::raised(),
-                root: std::env::current_dir()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_else(|_| ".".to_string()),
-            }],
+            projects,
             threads,
             selected_thread,
-            next_thread_id: 100,
+            next_thread_id,
             search,
             composer,
             scroll: ScrollHandle::new(),
@@ -151,11 +160,15 @@ impl Rex {
             models: Vec::new(),
             model: 0,
             effort: 1,
-            permission: 0,
-            pending: Vec::new(),
+            pending: Default::default(),
+            drafts: Default::default(),
+            storage,
+            closing: false,
+            _quit_subscription: quit_subscription,
             toast: None,
             toast_id: 0,
             _composer_subscription: composer_subscription,
+            _composer_observer: composer_observer,
             _search_subscription: search_subscription,
         }
     }
@@ -180,108 +193,190 @@ impl Rex {
         }
     }
 
+    fn stop_all(&self) {
+        for run in self.pending.values() {
+            run.stop();
+        }
+    }
+
+    fn save_thread(&self, thread: &Thread) -> Result<(), String> {
+        self.storage.as_ref().map_err(Clone::clone)?
+            .save_thread(thread).map_err(|error| error.to_string())
+    }
+
     fn send_message(&mut self, text: String, cx: &mut Context<Self>) {
-        let Some(thread_id) = self.selected_thread else {
+        let Some(thread) = self.selected_thread() else {
             return;
         };
-
-        let session_id = self
-            .threads
-            .iter()
-            .find(|thread| thread.id == thread_id)
-            .and_then(|thread| thread.opencode_session.clone());
-
-        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == thread_id) {
-            if thread.messages.is_empty() {
-                thread.title = title_from_prompt(&text);
-            }
-            thread.messages.push(Message::User(text.clone()));
-            thread.status = ThreadStatus::Working;
-            thread.updated = "now".into();
+        if self.closing {
+            return;
         }
-        self.pending.push(thread_id);
+        let root = self.projects[thread.project].root.clone();
+        if !root.is_dir() {
+            self.notify("Restore the project folder before sending.", cx);
+            return;
+        }
+        if thread.session_missing {
+            self.notify("Choose Start fresh before sending to OpenCode.", cx);
+            return;
+        }
+        if let Some(active) = self.threads.iter().find(|other| {
+            other.project == thread.project && self.pending.contains_key(&other.id)
+        }) {
+            self.notify(format!("Already running in {}", active.title), cx);
+            return;
+        }
+
+        let thread_id = thread.id;
+        let mut updated = thread.clone();
+        if updated.messages.is_empty() {
+            updated.title = title_from_prompt(&text);
+        }
+        updated.messages.push(Message::User(text.clone()));
+        updated.status = ThreadStatus::Working;
+        updated.updated = "now".into();
+        if let Err(error) = self.save_thread(&updated) {
+            self.notify(format!("Could not save prompt: {error}"), cx);
+            return;
+        }
+        let session_id = updated.opencode_session.clone();
+        *self.threads.iter_mut().find(|thread| thread.id == thread_id).unwrap() = updated;
+
+        let (tx, rx) = smol::channel::unbounded();
+        let run = opencode::run_prompt(self.model_string(), session_id, text.clone(), root, tx);
+        self.pending.insert(thread_id, run);
         self.model_picker_open = false;
         self.scroll.scroll_to_bottom();
         cx.notify();
 
-        let model = self.model_string();
-        let (tx, rx) = smol::channel::unbounded();
-        let cwd = std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_else(|_| ".".to_string());
-        opencode::run_prompt(model, "build".to_string(), session_id, text.clone(), cwd, tx);
-
         cx.spawn(async move |this, cx| {
             while let Ok(event) = rx.recv().await {
-                let done = event.kind == "done";
                 let result = this.update(cx, |this, cx| {
-                    if !event.session_id.is_empty()
-                        && let Some(thread) = this.threads.iter_mut().find(|t| t.id == thread_id)
-                        && thread.opencode_session.is_none()
-                    {
-                        thread.opencode_session = Some(event.session_id.clone());
-                    }
-
-                    match event.kind.as_str() {
-                        "text" => {
-                            if let Some(txt) = event.text
-                                && !txt.trim().is_empty()
-                                && let Some(thread) = this.threads.iter_mut().find(|t| t.id == thread_id)
-                            {
-                                thread.messages.push(Message::Assistant(txt));
-                            }
-                        }
-                        "tool" => {
-                            let command = event
-                                .tool_input
-                                .clone()
-                                .unwrap_or_else(|| "tool".to_string());
-                            let output = event.tool_output.clone().unwrap_or_default();
-                            let ok = event.tool_ok.unwrap_or(true);
-                            if let Some(thread) = this.threads.iter_mut().find(|t| t.id == thread_id) {
-                                thread.messages.push(Message::Command {
-                                    command,
-                                    output,
-                                    ok,
-                                });
-                            }
-                        }
-                        "error" => {
-                            if let Some(thread) = this.threads.iter_mut().find(|t| t.id == thread_id) {
-                                thread
-                                    .messages
-                                    .push(Message::Assistant(event.text.unwrap_or_default()));
-                            }
-                        }
-                        _ => {}
-                    }
-
-                    if done {
-                        if let Some(thread) = this.threads.iter_mut().find(|t| t.id == thread_id) {
-                            thread.status = ThreadStatus::Idle;
-                            thread.updated = "now".into();
-                        }
-                        if let Some(position) =
-                            this.pending.iter().position(|id| *id == thread_id)
-                        {
-                            this.pending.remove(position);
-                        }
-                        if this.sound_enabled && !this.window_active {
-                            sound::play_completion();
-                        }
-                    }
-                    this.scroll.scroll_to_bottom();
-                    cx.notify();
+                    this.apply_run_event(thread_id, &text, event, cx)
                 });
-                if result.is_err() {
-                    break;
-                }
-                if done {
+                if !matches!(result, Ok(false)) {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    fn apply_run_event(
+        &mut self,
+        thread_id: u64,
+        prompt: &str,
+        event: opencode::Event,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use opencode::{Activity, Event, Outcome};
+
+        if matches!(event, Event::Started) {
+            if self.selected_thread == Some(thread_id) {
+                self.composer.update(cx, |composer, cx| {
+                    if composer.content().trim() == prompt {
+                        composer.clear(cx);
+                    }
+                });
+            } else if self.drafts.get(&thread_id).is_some_and(|draft| draft.trim() == prompt) {
+                self.drafts.remove(&thread_id);
+            }
+            return false;
+        }
+
+        let done = matches!(event, Event::Finished(_));
+        let completed = matches!(event, Event::Finished(Outcome::Done));
+        let index = self.threads.iter().position(|thread| thread.id == thread_id).unwrap();
+        let thread = &mut self.threads[index];
+        match event {
+            Event::Activity { session_id, activity } => {
+                if thread.opencode_session.is_none() {
+                    thread.opencode_session = session_id.filter(|id| !id.is_empty());
+                }
+                match activity {
+                    Activity::Session => {}
+                    Activity::Text(text) => thread.messages.push(Message::Assistant(text)),
+                    Activity::Tool { command, output, ok } => {
+                        thread.messages.push(Message::Command { command, output, ok });
+                    }
+                    Activity::Error(error) => thread.messages.push(Message::Notice(error)),
+                }
+            }
+            Event::Finished(outcome) => match outcome {
+                Outcome::MissingSession => {
+                    thread.messages.pop();
+                    thread.session_missing = true;
+                    thread.status = ThreadStatus::Idle;
+                }
+                Outcome::Failed(error) => {
+                    if let Some(error) = error {
+                        thread.messages.push(Message::Notice(error));
+                    }
+                    thread.status = ThreadStatus::Error;
+                }
+                Outcome::Interrupted => thread.interrupt(),
+                Outcome::Done => thread.status = ThreadStatus::Done,
+            },
+            Event::Started => unreachable!(),
+        }
+
+        if let Err(error) = self.save_thread(&self.threads[index]) {
+            if let Some(run) = self.pending.get(&thread_id) {
+                run.stop();
+            }
+            self.notify(format!("Could not save thread: {error}"), cx);
+        }
+        if done {
+            self.pending.remove(&thread_id);
+            if completed && self.sound_enabled && !self.window_active {
+                sound::play_completion();
+            }
+            if self.closing && self.pending.is_empty() {
+                cx.quit();
+            }
+        }
+        if self.selected_thread == Some(thread_id) {
+            self.scroll.scroll_to_bottom();
+        }
+        cx.notify();
+        done
+    }
+
+    fn confirm_fresh_session(&self, id: u64, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            gpui::PromptLevel::Warning,
+            "Start a fresh OpenCode session?",
+            Some("Earlier messages stay visible in Rex. The new session receives your next prompt."),
+            &[
+                gpui::PromptButton::Ok("Start fresh".into()),
+                gpui::PromptButton::Cancel("Cancel".into()),
+            ],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                this.update(cx, |this, cx| this.start_fresh(id, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    fn start_fresh(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(thread) = self.threads.iter().find(|thread| thread.id == id && thread.session_missing) else {
+            return;
+        };
+        let mut updated = thread.clone();
+        updated.session_missing = false;
+        updated.opencode_session = None;
+        updated.messages.push(Message::Notice("A new OpenCode session starts with the next prompt.".into()));
+        if let Err(error) = self.save_thread(&updated) {
+            self.notify(format!("Could not reset session: {error}"), cx);
+            return;
+        }
+        let id = updated.id;
+        *self.threads.iter_mut().find(|thread| thread.id == id).unwrap() = updated;
+        self.scroll.scroll_to_bottom();
+        cx.notify();
     }
 
     fn notify(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -306,8 +401,15 @@ impl Rex {
 
     fn select_thread(&mut self, thread_id: u64, window: &mut Window, cx: &mut Context<Self>) {
         if self.selected_thread != Some(thread_id) {
+            if let Some(previous) = self.selected_thread {
+                let draft = self.composer.read(cx).content().to_owned();
+                if !draft.is_empty() {
+                    self.drafts.insert(previous, draft);
+                }
+            }
             self.selected_thread = Some(thread_id);
-            self.composer.update(cx, |composer, cx| composer.clear(cx));
+            let draft = self.drafts.remove(&thread_id).unwrap_or_default();
+            self.composer.update(cx, |composer, cx| composer.set_content(draft, cx));
             self.scroll.scroll_to_bottom();
         }
         self.model_picker_open = false;
@@ -317,28 +419,81 @@ impl Rex {
 
     fn new_thread(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
         let id = self.next_thread_id;
+        if self.projects.get(project).is_none() {
+            self.prompt_for_project(cx);
+            return;
+        }
+        let thread = Thread {
+            id,
+            project,
+            title: "New thread".into(),
+            branch: String::new(),
+            updated: "now".into(),
+            status: ThreadStatus::Idle,
+            settled: false,
+            messages: Vec::new(),
+            opencode_session: None,
+            session_missing: false,
+        };
+        if let Err(error) = self.save_thread(&thread) {
+            self.notify(format!("Could not create thread: {error}"), cx);
+            return;
+        }
         self.next_thread_id += 1;
-        let project = project.min(self.projects.len().saturating_sub(1));
-
-        self.threads.insert(
-            0,
-            Thread {
-                id,
-                project,
-                title: "New thread".into(),
-                branch: "main".into(),
-                updated: "now".into(),
-                status: ThreadStatus::Idle,
-                settled: false,
-                messages: Vec::new(),
-                opencode_session: None,
-            },
-        );
-        self.selected_thread = Some(id);
+        self.threads.insert(0, thread);
         self.settled_open = true;
-        self.composer.update(cx, |composer, cx| composer.clear(cx));
-        self.scroll.scroll_to_bottom();
-        self.focus_composer(window, cx);
+        self.select_thread(id, window, cx);
+    }
+
+    fn prompt_for_project(&mut self, cx: &mut Context<Self>) {
+        if let Err(error) = &self.storage {
+            self.notify(format!("Could not open Rex data: {error}"), cx);
+            return;
+        }
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select a folder to work in".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            match rx.await {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(folder) = paths.into_iter().next() {
+                        this.update(cx, |this, cx| this.open_project(folder, cx)).ok();
+                    }
+                }
+                Ok(Err(error)) => {
+                    this.update(cx, |this, cx| this.notify(error.to_string(), cx)).ok();
+                }
+                _ => {}
+            }
+        })
+        .detach();
+    }
+
+    fn open_project(&mut self, folder: std::path::PathBuf, cx: &mut Context<Self>) {
+        let root = match folder.canonicalize() {
+            Ok(root) if root.is_dir() => root,
+            _ => {
+                self.notify("The selected folder is unavailable.", cx);
+                return;
+            }
+        };
+        if self.projects.iter().any(|project| project.root == root) {
+            self.notify("That project is already open.", cx);
+            return;
+        }
+        let id = self.projects.len();
+        let result = self.storage.as_ref().map_err(Clone::clone).and_then(|db| {
+            db.save_project(id, &root).map_err(|error| error.to_string())
+        });
+        if let Err(error) = result {
+            self.notify(format!("Could not save project: {error}"), cx);
+            return;
+        }
+        self.projects.push(storage::project_for_folder(root));
+        self.sidebar_visible = true;
         cx.notify();
     }
 
@@ -349,40 +504,6 @@ impl Rex {
             *expanded = !*expanded;
             cx.notify();
         }
-    }
-
-    fn approve_command(
-        &mut self,
-        thread_id: u64,
-        index: usize,
-        run: bool,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == thread_id) {
-            if let Some(Message::Command {
-                command,
-                output,
-                ok,
-            }) = thread.messages.get_mut(index)
-            {
-                let command = command.clone();
-                *ok = true;
-                *output = if run {
-                    format!("{command}\n✓ 1 migration applied in 240ms")
-                } else {
-                    "Skipped by you.".into()
-                };
-            }
-            thread.status = ThreadStatus::Idle;
-        }
-        self.notify(
-            if run {
-                "Migration applied"
-            } else {
-                "Command skipped"
-            },
-            cx,
-        );
     }
 
     fn insert_mention(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -396,12 +517,6 @@ impl Rex {
         });
         self.focus_composer(window, cx);
         cx.notify();
-    }
-
-    fn cycle_permission(&mut self, cx: &mut Context<Self>) {
-        self.permission = (self.permission + 1) % PERMISSIONS.len();
-        let label = PERMISSIONS[self.permission];
-        self.notify(format!("Permission mode: {label}"), cx);
     }
 
     fn copy_branch(&mut self, branch: &str, cx: &mut Context<Self>) {
@@ -442,7 +557,7 @@ impl Rex {
     }
 
     fn new_thread_action(&mut self, _: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
-        self.new_thread(0, window, cx);
+        self.new_thread(self.selected_thread().map_or(0, |thread| thread.project), window, cx);
     }
 }
 
@@ -452,6 +567,12 @@ impl Rex {
 
 fn icon(path: &'static str, size: f32, color: Hsla) -> gpui::Svg {
     svg().path(path).size(px(size)).text_color(color)
+}
+
+fn action_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    div().id(id).px(px(10.)).py(px(5.)).rounded(px(6.))
+        .bg(theme::raised()).text_color(theme::foreground()).cursor_pointer()
+        .hover(|style| style.bg(theme::hover())).child(label)
 }
 
 fn icon_button(id: impl Into<ElementId>, path: &'static str, size: f32) -> Stateful<Div> {
@@ -490,6 +611,7 @@ fn status_dot(status: ThreadStatus) -> Div {
         ThreadStatus::Approval => theme::amber(),
         ThreadStatus::Done => theme::green(),
         ThreadStatus::Error => theme::red(),
+        ThreadStatus::Interrupted => theme::amber(),
     };
     div().flex_none().size(px(6.)).rounded_full().bg(color)
 }
@@ -721,6 +843,12 @@ fn message_view(
                     .child(text.clone()),
             )
             .into_any_element(),
+        Message::Notice(text) => div()
+            .py(px(8.))
+            .text_size(px(12.5))
+            .text_color(theme::muted())
+            .child(text.clone())
+            .into_any_element(),
         Message::Assistant(text) => div()
             .w_full()
             .pb(px(20.))
@@ -741,7 +869,7 @@ fn message_view(
             command,
             output,
             ok,
-        } => command_message(thread_id, index, command, output, *ok, cx).into_any_element(),
+        } => command_message(command, output, *ok).into_any_element(),
     }
 }
 
@@ -886,15 +1014,8 @@ fn diff_message(files: usize, additions: usize, deletions: usize, dir: &str) -> 
     )
 }
 
-fn command_message(
-    thread_id: u64,
-    index: usize,
-    command: &str,
-    output: &str,
-    ok: bool,
-    cx: &mut Context<Rex>,
-) -> Div {
-    let mut card = div()
+fn command_message(command: &str, output: &str, ok: bool) -> Div {
+    let card = div()
         .rounded(px(10.))
         .border_1()
         .border_color(if ok {
@@ -936,9 +1057,9 @@ fn command_message(
                         .child(status_dot(if ok {
                             ThreadStatus::Done
                         } else {
-                            ThreadStatus::Approval
+                            ThreadStatus::Error
                         }))
-                        .child(if ok { "Done" } else { "Waiting" }),
+                        .child(if ok { "Done" } else { "Failed" }),
                 ),
         )
         .child(
@@ -952,60 +1073,8 @@ fn command_message(
                 .child(output.to_string()),
         );
 
-    if !ok {
-        let id = (thread_id as usize) * 1000 + index;
-        card = card.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .px(px(12.))
-                .py(px(8.))
-                .border_t_1()
-                .border_color(theme::border_soft())
-                .child(
-                    div()
-                        .id(ElementId::named_usize("run-command", id))
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .bg(theme::primary())
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::foreground())
-                        .cursor_pointer()
-                        .hover(|style| style.opacity(0.9))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.approve_command(thread_id, index, true, cx)
-                        }))
-                        .child("Run"),
-                )
-                .child(
-                    div()
-                        .id(ElementId::named_usize("skip-command", id))
-                        .h(px(26.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .bg(theme::raised())
-                        .flex()
-                        .items_center()
-                        .text_size(px(11.))
-                        .text_color(theme::muted())
-                        .cursor_pointer()
-                        .hover(|style| style.bg(theme::hover()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.approve_command(thread_id, index, false, cx)
-                        }))
-                        .child("Skip"),
-                ),
-        );
-    }
-
     div().w_full().pb(px(20.)).child(card)
 }
-
 
 fn toast_view(message: &str) -> Div {
     div()
@@ -1068,7 +1137,17 @@ impl Render for Rex {
                 root = root.child(self.render_details(thread, cx));
             }
         } else {
-            root = root.child(div().flex_1());
+            let empty = div().flex_1().flex().flex_col()
+                .items_center().justify_center().gap(px(12.));
+            root = root.child(if let Err(error) = &self.storage {
+                empty.child(format!("Could not open Rex data: {error}"))
+            } else if self.projects.is_empty() {
+                empty.child(action_button("open-first-project", "Open Folder")
+                    .on_click(cx.listener(|this, _, _, cx| this.prompt_for_project(cx))))
+            } else {
+                empty.child(action_button("create-first-thread", "New thread")
+                    .on_click(cx.listener(|this, _, window, cx| this.new_thread(0, window, cx))))
+            });
         }
 
         if self.model_picker_open {
@@ -1163,6 +1242,9 @@ impl Rex {
                                 .text_color(theme::muted())
                                 .child(project.name.clone()),
                         )
+                        .when(!project.root.is_dir(), |row| {
+                            row.child(div().text_size(px(10.)).text_color(theme::amber()).child("Missing"))
+                        })
                         .child(
                             div()
                                 .id(("new-project-thread", project_index))
@@ -1321,7 +1403,7 @@ impl Rex {
                             .text_size(px(9.5))
                             .font_weight(FontWeight::BOLD)
                             .text_color(theme::background())
-                            .child("T3"),
+                            .child("R"),
                     )
                     .child(
                         div()
@@ -1340,67 +1422,13 @@ impl Rex {
                                 div()
                                     .text_size(px(10.))
                                     .text_color(theme::faint())
-                                    .child("harbor workspace"),
+                                    .child("Local projects"),
                             ),
                     )
                     .child(
-                        icon_button("new-thread-top", "icons/square-pen.svg", 15.).on_click(
+                        icon_button("open-folder", "icons/folder.svg", 15.).on_click(
                             cx.listener(|this, _, _window, cx| {
-                                let entity = cx.entity();
-                                let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                    files: false,
-                                    directories: true,
-                                    multiple: false,
-                                    prompt: Some("Select a folder to work in".into()),
-                                });
-                                cx.spawn(async move |_this, cx| {
-                                    if let Ok(Ok(Some(paths))) = rx.await
-                                        && !paths.is_empty()
-                                    {
-                                        let folder = paths[0].clone();
-                                        entity
-                                            .update(cx, |this, cx| {
-                                                let name = folder
-                                                    .file_name()
-                                                    .map(|n| n.to_string_lossy().to_string())
-                                                    .unwrap_or_else(|| "workspace".to_string());
-                                                let initials: String =
-                                                    name.chars().take(2).collect::<String>().to_uppercase();
-                                                let root = folder.to_string_lossy().to_string();
-                                                let project_index = this.projects.len();
-                                                this.projects.push(Project {
-                                                    name,
-                                                    initials,
-                                                    fg: theme::primary(),
-                                                    bg: theme::raised(),
-                                                    root: root.clone(),
-                                                });
-                                                let id = this.next_thread_id;
-                                                this.next_thread_id += 1;
-                                                this.threads.insert(
-                                                    0,
-                                                    Thread {
-                                                        id,
-                                                        project: project_index,
-                                                        title: "New thread".into(),
-                                                        branch: "main".into(),
-                                                        updated: "now".into(),
-                                                        status: ThreadStatus::Idle,
-                                                        settled: false,
-                                                        messages: Vec::new(),
-                                                        opencode_session: None,
-                                                    },
-                                                );
-                                                this.selected_thread = Some(id);
-                                                this.settled_open = true;
-                                                this.composer.update(cx, |composer, cx| composer.clear(cx));
-                                                this.scroll.scroll_to_bottom();
-                                                cx.notify();
-                                            })
-                                            .ok();
-                                    }
-                                })
-                                .detach();
+                                this.prompt_for_project(cx);
                             }),
                         ),
                     ),
@@ -1431,11 +1459,6 @@ impl Rex {
                             .px(px(6.))
                             .py(px(6.))
                             .rounded(px(8.))
-                            .cursor_pointer()
-                            .hover(|style| style.bg(theme::hover()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                
-                            }))
                             .child(
                                 div()
                                     .flex_none()
@@ -1513,7 +1536,32 @@ impl Rex {
             .bg(theme::background())
             .child(self.render_header(thread, cx))
             .child(self.render_timeline(thread, cx))
-            .child(self.render_composer(window, cx))
+            .child(self.render_run_controls(thread, cx))
+            .child(self.render_composer(thread, window, cx))
+    }
+
+    fn render_run_controls(&self, thread: &Thread, cx: &mut Context<Self>) -> Div {
+        let controls = div().flex().items_center().justify_center().gap(px(10.))
+            .text_size(px(12.)).text_color(theme::muted());
+        if self.closing {
+            controls.child("Stopping active runs…")
+        } else if self.pending.contains_key(&thread.id) {
+            let id = thread.id;
+            controls.child(action_button("stop-run", "Stop").on_click(cx.listener(move |this, _, _, _| {
+                if let Some(run) = this.pending.get(&id) {
+                    run.stop();
+                }
+            })))
+        } else if !self.projects[thread.project].root.is_dir() {
+            controls.child("Restore the project folder to send messages.")
+        } else if thread.session_missing {
+            let id = thread.id;
+            controls.child("OpenCode session missing.")
+                .child(action_button("start-fresh", "Start fresh")
+                    .on_click(cx.listener(move |this, _, window, cx| this.confirm_fresh_session(id, window, cx))))
+        } else {
+            controls
+        }
     }
 
     fn render_header(&self, thread: &Thread, cx: &mut Context<Self>) -> Div {
@@ -1562,7 +1610,7 @@ impl Rex {
 
         if thread.status == ThreadStatus::Approval {
             left = left.child(status_dot(ThreadStatus::Approval));
-        } else if thread.status == ThreadStatus::Working || self.pending.contains(&thread.id) {
+        } else if thread.status == ThreadStatus::Working || self.pending.contains_key(&thread.id) {
             left = left.child(status_dot(ThreadStatus::Working));
         }
 
@@ -1610,12 +1658,12 @@ impl Rex {
             .flex_col();
 
         if thread.messages.is_empty() {
-            content = content.child(self.render_empty_state(cx));
+            content = content.child(self.render_empty_state());
         } else {
             for (index, message) in thread.messages.iter().enumerate() {
                 content = content.child(message_view(thread.id, message, index, cx));
             }
-            if self.pending.contains(&thread.id) {
+            if self.pending.contains_key(&thread.id) {
                 content = content.child(
                     div()
                         .flex()
@@ -1643,7 +1691,7 @@ impl Rex {
             .child(div().w_full().flex().justify_center().child(content))
     }
 
-    fn render_empty_state(&self, cx: &mut Context<Self>) -> Div {
+    fn render_empty_state(&self) -> Div {
         div()
             .w_full()
             .flex()
@@ -1685,15 +1733,10 @@ impl Rex {
             )
     }
 
-    fn render_composer(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn render_composer(&self, thread: &Thread, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let focused = self.composer.read(cx).focus_handle(cx).is_focused(window);
-        let has_content = !self.composer.read(cx).content().trim().is_empty();
-        let permission = PERMISSIONS[self.permission];
-        let permission_icon = match self.permission {
-            0 => "icons/shield.svg",
-            1 => "icons/sparkles.svg",
-            _ => "icons/lock.svg",
-        };
+        let has_content = !self.composer.read(cx).content().trim().is_empty() &&
+            !self.closing && !thread.session_missing && self.projects[thread.project].root.is_dir();
         let model_name = self
             .models
             .get(self.model)
@@ -1712,26 +1755,6 @@ impl Rex {
                 icon_button("attach", "icons/paperclip.svg", 14.).on_click(
                     cx.listener(|this, _, window, cx| this.insert_mention(window, cx)),
                 ),
-            )
-            .child(
-                div()
-                    .id("permission-chip")
-                    .h(px(26.))
-                    .px(px(7.))
-                    .rounded(px(6.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .cursor_pointer()
-                    .hover(|style| style.bg(theme::hover()))
-                    .on_click(cx.listener(|this, _, _, cx| this.cycle_permission(cx)))
-                    .child(icon(permission_icon, 12., theme::muted()))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(theme::muted())
-                            .child(permission),
-                    ),
             )
             .child(
                 div()
@@ -1759,11 +1782,7 @@ impl Rex {
                     .child(icon("icons/chevron-down.svg", 10., theme::faint())),
             )
             .child(div().flex_1())
-            .child(
-                icon_button("mic", "icons/mic.svg", 14.).on_click(cx.listener(
-                    |this, _, _, cx| {},
-                )),
-            )
+
             .child(
                 div()
                     .id("send-button")
@@ -1780,10 +1799,9 @@ impl Rex {
                             .hover(|style| style.opacity(0.9))
                     })
                     .when(!has_content, |this| this.bg(theme::raised()))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.composer
-                            .update(cx, |composer, cx| composer.submit(cx));
-                    }))
+                    .when(has_content, |button| button.on_click(cx.listener(|this, _, _, cx| {
+                        this.composer.update(cx, |composer, cx| composer.submit(cx));
+                    })))
                     .child(icon(
                         "icons/arrow-up.svg",
                         14.,
@@ -1955,7 +1973,7 @@ impl Rex {
                                     .font_family(theme::MONO)
                                     .text_size(px(10.))
                                     .text_color(theme::subtle())
-                                    .child(project.root.clone()),
+                                    .child(project.root.display().to_string()),
                             ),
                     ),
             );
@@ -2285,12 +2303,24 @@ fn main() {
                         }
                     })
                     .detach();
+                    let close_view = view.downgrade();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        close_view.update(cx, |this, cx| {
+                            if this.pending.is_empty() {
+                                return true;
+                            }
+                            this.closing = true;
+                            this.stop_all();
+                            cx.notify();
+                            false
+                        }).unwrap_or(true)
+                    });
                     window.set_window_title("rex");
                     window.focus(&view.read(cx).composer.read(cx).focus_handle(cx));
                     view
                 },
             )
-            .expect("failed to open T3 Code window");
+            .expect("failed to open Rex window");
 
             cx.activate(true);
         });

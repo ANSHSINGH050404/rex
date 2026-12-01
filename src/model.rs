@@ -1,18 +1,22 @@
 use gpui::{Hsla, rgb};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThreadStatus {
     Idle,
     Working,
     Approval,
     Done,
     Error,
+    Interrupted,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub enum Message {
     User(String),
     Assistant(String),
+    Notice(String),
     Work {
         label: String,
         expanded: bool,
@@ -31,7 +35,7 @@ pub enum Message {
     },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Thread {
     pub id: u64,
     pub project: usize,
@@ -42,9 +46,17 @@ pub struct Thread {
     pub settled: bool,
     pub messages: Vec<Message>,
     pub opencode_session: Option<String>,
+    #[serde(default)]
+    pub session_missing: bool,
 }
 
 impl Thread {
+    pub fn interrupt(&mut self) {
+        self.status = ThreadStatus::Interrupted;
+        self.messages.push(Message::Notice("Run interrupted.".into()));
+    }
+
+
     pub fn preview(&self) -> String {
         self.messages
             .iter()
@@ -63,7 +75,7 @@ pub struct Project {
     pub initials: String,
     pub fg: Hsla,
     pub bg: Hsla,
-    pub root: String,
+    pub root: PathBuf,
 }
 
 pub fn sample_projects() -> Vec<Project> {
@@ -130,6 +142,7 @@ The migration is ready to run. Want me to apply it?"#
                 },
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 2,
@@ -177,6 +190,7 @@ I tested it by hand too: typed with the network off, reloaded, went back online,
                 },
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 3,
@@ -202,6 +216,7 @@ The full suite is green now."#
                 ),
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 4,
@@ -227,6 +242,7 @@ I also removed the old Docker detour. It was the biggest source of drop-off."#
                 ),
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 5,
@@ -249,6 +265,7 @@ Typecheck and the full API suite pass on 24."#
                 ),
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 6,
@@ -270,6 +287,7 @@ Typecheck and the full API suite pass on 24."#
                 ),
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 7,
@@ -286,6 +304,7 @@ Typecheck and the full API suite pass on 24."#
                 ),
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 8,
@@ -302,6 +321,7 @@ Typecheck and the full API suite pass on 24."#
                 ),
             ],
                 opencode_session: None,
+            session_missing: false,
         },
         Thread {
             id: 9,
@@ -318,6 +338,7 @@ Typecheck and the full API suite pass on 24."#
                 ),
             ],
                 opencode_session: None,
+            session_missing: false,
         },
     ]
 }
