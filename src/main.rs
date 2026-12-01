@@ -2,6 +2,7 @@ mod input;
 mod markdown;
 mod model;
 mod opencode;
+mod sound;
 mod theme;
 
 use std::borrow::Cow;
@@ -55,6 +56,8 @@ impl AssetSource for Assets {
             "icons/send.svg" => include_bytes!("../assets/icons/send.svg"),
             "icons/settings.svg" => include_bytes!("../assets/icons/settings.svg"),
             "icons/shield.svg" => include_bytes!("../assets/icons/shield.svg"),
+            "icons/speaker.svg" => include_bytes!("../assets/icons/speaker.svg"),
+            "icons/speaker-off.svg" => include_bytes!("../assets/icons/speaker-off.svg"),
             "icons/sliders.svg" => include_bytes!("../assets/icons/sliders.svg"),
             "icons/sparkles.svg" => include_bytes!("../assets/icons/sparkles.svg"),
             "icons/square-pen.svg" => include_bytes!("../assets/icons/square-pen.svg"),
@@ -93,6 +96,8 @@ struct Rex {
     details_visible: bool,
     settled_open: bool,
     model_picker_open: bool,
+    sound_enabled: bool,
+    window_active: bool,
     models: Vec<String>,
     model: usize,
     effort: usize,
@@ -141,6 +146,8 @@ impl Rex {
             details_visible: true,
             settled_open: true,
             model_picker_open: false,
+            sound_enabled: true,
+            window_active: true,
             models: Vec::new(),
             model: 0,
             effort: 1,
@@ -258,6 +265,9 @@ impl Rex {
                             this.pending.iter().position(|id| *id == thread_id)
                         {
                             this.pending.remove(position);
+                        }
+                        if this.sound_enabled && !this.window_active {
+                            sound::play_completion();
                         }
                     }
                     this.scroll.scroll_to_bottom();
@@ -1031,6 +1041,7 @@ fn toast_view(message: &str) -> Div {
 
 impl Render for Rex {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.window_active = window.is_window_active();
         let selected = self.selected_thread().cloned();
 
         let mut root = div()
@@ -1457,6 +1468,30 @@ impl Rex {
                                             .text_color(theme::faint())
                                             .child("Local workspace"),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .id("sound-toggle")
+                                    .size(px(24.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|style| style.bg(theme::hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sound_enabled = !this.sound_enabled;
+                                        cx.notify();
+                                    }))
+                                    .child(icon(
+                                        if self.sound_enabled {
+                                            "icons/speaker.svg"
+                                        } else {
+                                            "icons/speaker-off.svg"
+                                        },
+                                        13.,
+                                        theme::subtle(),
+                                    )),
                             )
                             .child(icon("icons/settings.svg", 14., theme::subtle())),
                     ),
